@@ -291,8 +291,6 @@ export async function advanceStage(stageData, config, allPlayers) {
     await checkStorageHealth();
     let result = await requestMatchmaking(matchmakerParams);
 
-    await checkStorageHealth();
-    let result = await requestMatchmaking(matchmakerParams);
     if (result.aborted || (typeof config.isStale === 'function' && config.isStale())) {
         return stageData;
     }
