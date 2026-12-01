@@ -106,17 +106,21 @@ export async function advanceStage(stageData, config, allPlayers) {
     if (!stageData.playedBitmasks) stageData.playedBitmasks = {};
     if (!stageData.pastMatchups) stageData.pastMatchups = [];
 
-    // Track completed round matchups
+    // Collect completed round matchups locally first (do NOT mutate stageData before async awaits)
+    const roundByeIds = [];
+    const roundMatchupKeys = [];
     lastRound.forEach(m => {
         if (m.isBye && m.player1) {
-            stageData.playersWithByes.push(m.player1.id);
+            roundByeIds.push(m.player1.id);
         } else if (m.player1 && m.player2) {
-            stageData.pastMatchups.push(`${m.player1.id}-${m.player2.id}`);
-            stageData.pastMatchups.push(`${m.player2.id}-${m.player1.id}`);
+            roundMatchupKeys.push(`${m.player1.id}-${m.player2.id}`);
+            roundMatchupKeys.push(`${m.player2.id}-${m.player1.id}`);
         }
     });
 
     if (currentRoundNum >= stageData.totalRounds) {
+        stageData.playersWithByes.push(...roundByeIds);
+        stageData.pastMatchups.push(...roundMatchupKeys);
         stageData.isComplete = true;
         return stageData;
     }
@@ -227,9 +231,10 @@ export async function advanceStage(stageData, config, allPlayers) {
 
     // 3. Plain Greedy forward-scan handling for Byes
     if (isOdd && config.pairingAlgorithm === "plain_greedy") {
+        const allByes = new Set([...stageData.playersWithByes, ...roundByeIds]);
         let byePlayer = null;
         for (let i = playersToPair.length - 1; i >= 0; i--) {
-            if (!stageData.playersWithByes.includes(playersToPair[i].id)) {
+            if (!allByes.has(playersToPair[i].id)) {
                 byePlayer = playersToPair[i];
                 break;
             }
@@ -286,37 +291,70 @@ export async function advanceStage(stageData, config, allPlayers) {
     await checkStorageHealth();
     let result = await requestMatchmaking(matchmakerParams);
 
-    // 5. Handle Search Limit Hit / Timeout (Status 4 = Candidates, Status 5 = Timeout, Status 1 = Fallback)
-    if (result.status === 1 || result.status === 4 || result.status === 5) {
-        result = await new Promise((resolve) => {
+    await checkStorageHealth();
+    let result = await requestMatchmaking(matchmakerParams);
+    if (result.aborted || (typeof config.isStale === 'function' && config.isStale())) {
+        return stageData;
+    }
+
+    // 5. Handle Search Limit Hit / Timeout / Inconclusive
+    let candidateOffset = matchmakerParams.candidateOffset || 0;
+    while (result.status === 1 || result.status === 2 || result.status === 3 || result.status === 4 || result.status === 5) {
+        const modalOutcome = await new Promise((resolve) => {
             openSearchFallbackModal({
-                limitType: result.status === 5 ? "timeout" : "candidates",
+                limitType: result.status === 5 ? "timeout" : (result.status === 2 ? "inconclusive" : (result.status === 3 ? "unpairable" : "candidates")),
                 n: N,
                 players: pairingPool,
-                candidatePairs: result.pairs,
+                candidatePairs: (result.pairs && result.pairs.length > 0) ? result.pairs : [],
                 playedMatrix: playedMatrix,
                 currentRound: currentRoundNum + 1,
+                onAcceptDoomed: (doomedPairs) => {
+                    resolve({ action: 'accept', res: { status: 0, pairCount: doomedPairs.length, pairs: doomedPairs } });
+                },
+                onSkipCandidate: async () => {
+                    candidateOffset++;
+                    const nextRes = await requestMatchmaking({ ...matchmakerParams, candidateOffset });
+                    resolve({ action: 'skip', res: nextRes });
+                },
                 onResume: async (extraBudget) => {
                     const resumeParams = {
                         ...matchmakerParams,
                         maxCandidates: maxCand + extraBudget.extraCandidates,
-                        timeoutMs: (config.timeoutMs || 5000) + extraBudget.extraTimeoutMs
+                        timeoutMs: timeBudgetMs + extraBudget.extraTimeoutMs,
+                        candidateOffset
                     };
                     const res = await requestMatchmaking(resumeParams);
-                    resolve(res);
-                },
-                onAcceptDoomed: (doomedPairs) => {
-                    stageData.passiveCDCL = true;
-                    resolve({ status: 0, pairCount: doomedPairs.length, pairs: doomedPairs });
+                    resolve({ action: 'resume', res });
                 },
                 onManualPair: (manualPairs) => {
-                    stageData.passiveCDCL = true;
-                    resolve({ status: 0, pairCount: manualPairs.length, pairs: manualPairs });
+                    resolve({ action: 'manual', res: { status: 0, pairCount: manualPairs.length, pairs: manualPairs } });
                 }
             });
         });
+
+        if (typeof config.isStale === 'function' && config.isStale()) {
+            return stageData;
+        }
+
+        if (modalOutcome.action === 'accept' || modalOutcome.action === 'manual') {
+            stageData.passiveCDCL = true;
+            result = modalOutcome.res;
+            break;
+        }
+
+        result = modalOutcome.res;
+        if (result.aborted) return stageData;
+        if (result.status === 0) break;
     }
 
+    if (result.aborted || (typeof config.isStale === 'function' && config.isStale())) {
+        return stageData;
+    }
+
+    // Commit completed round tracking only after pairing succeeds on a non-stale stage
+    stageData.playersWithByes.push(...roundByeIds);
+    stageData.pastMatchups.push(...roundMatchupKeys);
+    
     // 6. Build next round's match objects
     const rawPairs = [];
     result.pairs.forEach(([uIdx, vIdx]) => {
