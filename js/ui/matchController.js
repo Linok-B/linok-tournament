@@ -2,6 +2,7 @@ import { getIcon } from './icons.js';
 import { validateDPWStageReadiness } from './dpwSetup.js';
 import { saveTournamentLocally } from '../store/localData.js';
 import { exportTournamentJSON } from '../store/export.js';
+import { abortMatchmaking } from '../engine/matchmakers/matchmakerBridge.js';
 
 function injectActionModalsHTML() {
     if (document.getElementById('warning-modal')) return;
@@ -96,10 +97,10 @@ export function initMatchController(getTournament, onUpdate) {
             // Send to Engine
             const success = await currentTournament.reportMatchScore(matchId, score1, score2, draws);
             
-            if (success) {
+            if (success === true) {
                 await saveTournamentLocally(currentTournament);
                 if (typeof onUpdate === 'function') onUpdate();
-            } else {
+            } else if (success === false) {
                 alert("Error reporting score.");
             }
         }
@@ -127,6 +128,7 @@ export function initMatchController(getTournament, onUpdate) {
 
         // 4. Handle Edit Match Button (Custom Modal)
         if (e.target && e.target.classList.contains('btn-edit-match')) {
+            abortMatchmaking();
             const matchId = e.target.getAttribute('data-matchid');
             let result = currentTournament.undoMatch(matchId, false);
 
@@ -186,6 +188,8 @@ export function initMatchController(getTournament, onUpdate) {
             
             // Helper function to finalize and cleanly advance view
             async function executeEndStage() {
+                abortMatchmaking();
+                currentTournament._mutationEpoch = (currentTournament._mutationEpoch || 0) + 1;
                 currentTournament.recalculateAllStats(); 
                 activeStage.status = "completed";
                 activeStage.data.isComplete = true; 
