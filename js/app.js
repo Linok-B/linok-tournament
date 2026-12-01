@@ -13,6 +13,7 @@ import { renderBlueprintList, initBlueprintBuilder } from './ui/blueprintBuilder
 import { initMatchController } from './ui/matchController.js';
 import { initStorageGuard, checkStorageHealth } from './ui/storageGuard.js';
 import { parsePlayerLine } from './utils/helpers.js';
+import { abortMatchmaking } from './engine/matchmakers/matchmakerBridge.js';
 
 
 // Auto-inject SVGs into the HTML
@@ -208,6 +209,8 @@ document.getElementById('btn-clear-data').addEventListener('click', async (e) =>
 
     document.getElementById('modal-btn-confirm').onclick = async () => {
         try {
+            abortMatchmaking();
+            currentTournament._mutationEpoch = (currentTournament._mutationEpoch || 0) + 1;
             // 1. Reset tournament state
             currentTournament.stages = [];
             currentTournament.status = "setup";
@@ -270,6 +273,8 @@ document.getElementById('file-import').addEventListener('change', (e) => {
         }
 
         if (result.type === 'single') {
+            abortMatchmaking();
+            currentTournament._mutationEpoch = (currentTournament._mutationEpoch || 0) + 1;
             currentTournament = Object.assign(new Tournament(), result.tournament);
             await saveTournamentLocally(currentTournament);
             window.viewingStageIndex = currentTournament.stages.length > 0 ? currentTournament.stages.length - 1 : 0;
@@ -285,6 +290,8 @@ document.getElementById('file-import').addEventListener('change', (e) => {
 
 document.getElementById('btn-open-library').addEventListener('click', () => {
     openTournamentLibraryModal(currentTournament, async (loadedTournament) => {
+        abortMatchmaking();
+        currentTournament._mutationEpoch = (currentTournament._mutationEpoch || 0) + 1;
         currentTournament = Object.assign(new Tournament(), loadedTournament);
         window.viewingStageIndex = currentTournament.stages.length > 0 ? currentTournament.stages.length - 1 : 0;
         await saveTournamentLocally(currentTournament);
