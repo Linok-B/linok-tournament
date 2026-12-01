@@ -19,6 +19,11 @@ let cdclActive = null;
 let cdclSpare = null;
 let satHunter = null;
 
+let isW1Busy = false;
+let isCDCLBusy = false;
+let isSATBusy = false;
+let activeAbort = null;
+
 let currentRequestId = 0;
 let proverRequestId = 0;
 
@@ -34,6 +39,7 @@ function killWorker(w) {
 function createMatchmakerWorker() {
     const w = new Worker('./js/engine/matchmakers/matchmakerWorker.js');
     w.onmessage = (e) => {
+        isW1Busy = false;
         const { id, success, status, pairCount, pairs, error } = e.data;
         const handler = pendingRequests.get(id);
         if (handler) {
@@ -100,7 +106,25 @@ function promoteSpareCDCL() {
     reWarmSpareCDCL();
 }
 
+function reWarmWorker1(engineType = 'blossom') {
+    killWorker(worker1);
+    worker1 = createMatchmakerWorker();
+    worker1.postMessage({ type: 'PRELOAD', engineType });
+    isW1Busy = false;
+}
+
+export function abortMatchmaking(nextEngineType) {
+    if (activeAbort) {
+        const fn = activeAbort;
+        activeAbort = null;
+        fn(nextEngineType);
+    }
+}
+
 export async function requestMatchmaking(params) {
+    // Preempt any older in-flight matchmaking request so globals and/or workers never collide
+    abortMatchmaking(params.engineType);
+
     startLoading("Computing Swiss Pairings...", 250);
 
     const reqId = ++currentRequestId;
@@ -109,7 +133,7 @@ export async function requestMatchmaking(params) {
     getCDCLSpare();
     getSATHunter();
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
         let isDone = false;
         let candidateOffset = params.candidateOffset || 0;
         let firstCandidate = null;
@@ -125,22 +149,46 @@ export async function requestMatchmaking(params) {
             verifyTimer = null;
         };
 
+        const cancelBusyProvers = () => {
+            if (isCDCLBusy) {
+                promoteSpareCDCL();
+                isCDCLBusy = false;
+            }
+            if (isSATBusy) {
+                reWarmSATHunter();
+                isSATBusy = false;
+            }
+        };
+
         const finish = (result) => {
             if (isDone) return;
             isDone = true;
+            if (activeAbort === abortSelf) activeAbort = null;
             cleanupTimers();
+            cancelBusyProvers();
             pendingRequests.delete(reqId);
             stopLoading();
             resolve(result);
         };
 
+        const abortSelf = (nextEngineType) => {
+            if (isDone) return;
+            pendingProverCallbacks.clear();
+            if (isW1Busy) {
+                reWarmWorker1(nextEngineType || params.engineType);
+            }
+            finish({ status: -1, aborted: true, pairCount: 0, pairs: [] });
+        };
+
+        activeAbort = abortSelf;
+
         // Watchdoggo
         const searchTimeoutMs = (params.timeoutMs || 5000);
         searchTimer = setTimeout(() => {
+            if (isDone) return;
             if (!firstCandidate && !bestInconclusiveCandidate) {
                 // Completely timed out with zero candidates found
-                killWorker(worker1);
-                worker1 = null;
+                reWarmWorker1(params.engineType);
                 finish({ status: 5, pairCount: 0, pairs: [] });
             }
             // If candidates exist, let verification grace window conclude naturally
@@ -156,39 +204,71 @@ export async function requestMatchmaking(params) {
             let satSettled = false;
             let cdclResult = 2; // Default inconclusive
             let satResult = 2;
-
-            // Start candidate verification timer of 1500ms
-            if (verifyTimer) clearTimeout(verifyTimer);
-            verifyTimer = setTimeout(() => {
-                if (!cdclSettled) {
-                    // CDCL timed out, so kill it
-                    promoteSpareCDCL();
-                    cdclSettled = true;
-                    cdclResult = 2;
-                }
-            }, 1500);
+            let resolved = false;
 
             return new Promise((vResolve) => {
+                const settleVerification = (verdict) => {
+                    if (resolved) return;
+                    resolved = true;
+                    if (verifyTimer) {
+                        clearTimeout(verifyTimer);
+                        verifyTimer = null;
+                    }
+                    pendingProverCallbacks.delete(cdclId);
+                    pendingProverCallbacks.delete(satId);
+                    cancelBusyProvers();
+                    vResolve(verdict);
+                };
+
                 const checkVerdict = () => {
+                    if (isDone || resolved) return;
                     // Immediate SAT confirmed by EITHER worker
                     if (cdclResult === 0 || satResult === 0) {
-                        vResolve(0);
+                        settleVerification(0);
                         return;
                     }
                     // CDCL confirmed UNSAT -> Candidate is dead
                     if (cdclResult === 1) {
-                        vResolve(1);
+                        settleVerification(1);
                         return;
                     }
                     // oth finished and are inconclusive
                     if (cdclSettled && satSettled) {
-                        vResolve(2);
+                        settleVerification(2);
                     }
                 };
+
+                // Start dedicated candidate verification grace timer
+                if (verifyTimer) clearTimeout(verifyTimer);
+                verifyTimer = setTimeout(() => {
+                    if (isDone || resolved) return;
+                    if (!cdclSettled) {
+                        // CDCL timed out: kill active and hot-swap spare. Leave SAT Hunter hunting if still hunting
+                        promoteSpareCDCL();
+                        isCDCLBusy = false;
+                        pendingProverCallbacks.delete(cdclId);
+                        cdclSettled = true;
+                        cdclResult = 2;
+                    }
+                    if (!satSettled && searchTimeoutMs > 0) {
+                        // Give SAT Hunter up to one final 1000ms grace tick if still hunting, otherwise settle
+                        setTimeout(() => {
+                            if (isDone || resolved || satSettled) return;
+                            reWarmSATHunter();
+                            isSATBusy = false;
+                            pendingProverCallbacks.delete(satId);
+                            satSettled = true;
+                            satResult = 2;
+                            checkVerdict();
+                        }, 1000);
+                    }
+                    checkVerdict();
+                }, 1500);
 
                 // Start CDCL Prover
                 pendingProverCallbacks.set(cdclId, {
                     resolve: (status) => {
+                        isCDCLBusy = false;
                         cdclSettled = true;
                         cdclResult = status;
                         checkVerdict();
@@ -196,12 +276,14 @@ export async function requestMatchmaking(params) {
                     reject: () => {
                         // Crashed/pathological candidate in CDCL: swap spare, mark inconclusive
                         promoteSpareCDCL();
+                        isCDCLBusy = false;
                         cdclSettled = true;
                         cdclResult = 2;
                         checkVerdict();
                     }
                 });
 
+                isCDCLBusy = true;
                 cdclActive.postMessage({
                     id: cdclId,
                     type: 'CDCL_PROVE',
@@ -215,18 +297,21 @@ export async function requestMatchmaking(params) {
                 // Start SAT Hunter
                 pendingProverCallbacks.set(satId, {
                     resolve: (status) => {
+                        isSATBusy = false;
                         satSettled = true;
                         satResult = status;
                         checkVerdict();
                     },
                     reject: () => {
                         reWarmSATHunter();
+                        isSATBusy = false;
                         satSettled = true;
                         satResult = 2;
                         checkVerdict();
                     }
                 });
 
+                isSATBusy = true;
                 satHunter.postMessage({
                     id: satId,
                     type: 'SAT_HUNT',
@@ -240,12 +325,14 @@ export async function requestMatchmaking(params) {
         };
 
         const handleWorker1Response = async (res) => {
+            if (isDone) return;
             try {
                 // Status 6: Worker 1 yielded the candidate for verification
                 if (res.status === 6) {
                     if (!firstCandidate) firstCandidate = res.pairs;
 
                     const verdict = await verifyCandidateParallel(res.pairs);
+                    if (isDone) return;
 
                     if (verdict === 0) {
                         // SAT Confirmed
@@ -256,6 +343,7 @@ export async function requestMatchmaking(params) {
                     if (verdict === 1) {
                         // CDCL proved UNSAT
                         candidateOffset++;
+                        isW1Busy = true;
                         w1.postMessage({ id: reqId, ...params, candidateOffset });
                         return;
                     }
@@ -263,14 +351,13 @@ export async function requestMatchmaking(params) {
                     // 2 is inconclusive
                     if (!bestInconclusiveCandidate) bestInconclusiveCandidate = res.pairs;
                     candidateOffset++;
-                    
-                    // If candidate limit or search budget reached, conclude with inconclusive status
+
                     if (candidateOffset >= (params.maxCandidates || 100)) {
                         finish({ status: 2, pairCount: bestInconclusiveCandidate.length, pairs: bestInconclusiveCandidate });
                         return;
                     }
 
-                    // Otherwise, ask Worker 1 for next cand
+                    isW1Busy = true;
                     w1.postMessage({ id: reqId, ...params, candidateOffset });
                     return;
                 }
@@ -296,10 +383,11 @@ export async function requestMatchmaking(params) {
 
         pendingRequests.set(reqId, {
             onMessage: handleWorker1Response,
-            reject: (err) => finish({ status: 5, pairCount: 0, pairs: [] })
+            reject: () => finish({ status: 5, pairCount: 0, pairs: [] })
         });
 
         // Start Worker 1
+        isW1Busy = true;
         w1.postMessage({ id: reqId, ...params, candidateOffset });
     });
 }
