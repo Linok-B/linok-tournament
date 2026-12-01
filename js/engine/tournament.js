@@ -7,6 +7,7 @@ export class Tournament {
         this.players = [];
         this.stages = [];
         this.status = "setup"; 
+        this._mutationEpoch = 0;
         
         this.settings = { 
             name: "Untitled Tournament",
@@ -103,6 +104,7 @@ export class Tournament {
             });
         }
         
+        this._mutationEpoch = (this._mutationEpoch || 0) + 1;
         this.status = "active";
         this.transitionToNextStage(this.players);
         return true;
@@ -228,15 +230,28 @@ export class Tournament {
         
         if (isRoundComplete) {
             const formatEngine = getFormat(activeStage.config.type);
+            const epochAtStart = this._mutationEpoch || 0;
+            const stageIdAtStart = activeStage.id;
             
             const combinedConfig = { 
                 ...this.settings, 
-                ...activeStage.config 
+                ...activeStage.config,
+                isStale: () => (
+                    (this._mutationEpoch || 0) !== epochAtStart ||
+                    this.status !== "active" ||
+                    activeStage.status !== "active" ||
+                    this.stages[this.stages.length - 1]?.id !== stageIdAtStart
+                )
             };
     
             // Await async format engine advance
-            activeStage.data = await formatEngine.advanceStage(activeStage.data, combinedConfig, this.players);
-    
+            const nextStageData = await formatEngine.advanceStage(activeStage.data, combinedConfig, this.players);
+
+            if (combinedConfig.isStale()) {
+                return 'aborted';
+            }
+
+            activeStage.data = nextStageData;
             this.recalculateAllStats();
     
             if (activeStage.data.isComplete) {
@@ -486,6 +501,7 @@ export class Tournament {
 
         // Reset the match
         targetMatch.winner = null;
+        this._mutationEpoch = (this._mutationEpoch || 0) + 1;
         // targetMatch.score1 = 0; // Commented out just in case
         // targetMatch.score2 = 0; // Commented out just in case
 
