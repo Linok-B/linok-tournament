@@ -34,6 +34,9 @@ function initSpinnerDOM() {
             pointer-events: none;
             transition: opacity 0.18s ease-out;
         }
+        #app-spinner-overlay.is-blocking {
+            pointer-events: auto;
+        }
         #app-spinner-overlay.is-visible {
             opacity: 1;
             pointer-events: auto;
@@ -153,6 +156,12 @@ async function runAnimationLoop() {
 export function startLoading(message = "Loading...", delay = 250) {
     initSpinnerDOM();
     document.getElementById('spinner-msg').innerText = message;
+
+    // Block clicks and focused Enter/Space
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+    }
+    spinnerElement.classList.add('is-blocking');
     
     // pick 1/3 random mode on each trigger
     mode = ALL_MODES[Math.floor(Math.random() * ALL_MODES.length)];
@@ -171,7 +180,7 @@ export function stopLoading() {
     clearTimeout(spinnerTimeout);
     if (!spinnerElement) return;
 
-    spinnerElement.classList.remove('is-visible');
+    spinnerElement.classList.remove('is-visible', 'is-blocking');
     isAnimating = false;
 
     // reset bar positions cleanly
