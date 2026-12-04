@@ -422,8 +422,13 @@ function drawBracketMath(stage, isActiveStage, tournament) {
                 const p1Parent = findVisualParent(childData.match, childData.match.player1.id);
                 if (p1Parent) {
                     drawRoute(p1Parent, childData);
-                } else if (childData.match.bracket === "losers" && isDropRound(childData.match) && childData.match.round > startIdx + 1) {
-                    // Failsafe if no parent found but it's a drop round (like L-R1 ghosts): draw drop
+                } else if (
+                    childData.match.bracket === "losers" &&
+                    isDropRound(childData.match) &&
+                    childData.match.round > startIdx + 1 &&
+                    !hasPastMatch(childData.match, childData.match.player1.id)
+                ) {
+                    // Failsafe: If no parent found anywhere (like L-R1 ghosts), draw pink drop
                     drawDropLine(childData);
                 }
             }
@@ -433,7 +438,12 @@ function drawBracketMath(stage, isActiveStage, tournament) {
                 const p2Parent = findVisualParent(childData.match, childData.match.player2.id);
                 if (p2Parent) {
                     drawRoute(p2Parent, childData);
-                } else if (childData.match.bracket === "losers" && isDropRound(childData.match) && childData.match.round > startIdx + 1) {
+                } else if (
+                    childData.match.bracket === "losers" &&
+                    isDropRound(childData.match) &&
+                    childData.match.round > startIdx + 1 &&
+                    !hasPastMatch(childData.match, childData.match.player2.id)
+                ) {
                     drawDropLine(childData);
                 }
             }
@@ -451,6 +461,12 @@ function drawBracketMath(stage, isActiveStage, tournament) {
         return prevLosers.length === currLosers.length || prevLosers.length === 0;
     }
 
+    function hasPastMatch(currentMatch, playerId) {
+        return visualRounds.flat().some(m =>
+            m.round < currentMatch.round && (m.player1?.id === playerId || m.player2?.id === playerId)
+        );
+    }
+    
     // Recursive back-track: Finds the last VISIBLE match a player was in
     function findVisualParent(currentMatch, playerId) {
         // Find all past matches for this player
