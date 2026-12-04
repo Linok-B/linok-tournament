@@ -78,42 +78,65 @@ export function advanceStage(stageData, config, allPlayers) {
     let newWMatches = [];
     let newLMatches = [];
 
-    // --- 1. ADVANCE WINNERS ---
+    // 1. Advance Winners
     if (wMatches.length > 1) {
         for (let i = 0; i < wMatches.length; i += 2) {
             newWMatches.push(createMatch(wMatches[i].winner, wMatches[i + 1]?.winner, nextRoundNum, "winners"));
         }
     }
 
-    // --- 2. ADVANCE LOSERS ---
-    // Do NOT filter out nulls. Must keep the exact array length to preserve the bracket shape
-    const newDrops = wMatches.map(m => {
-        if (m.winner?.isPhantom) return null;
-        if (m.winner?.id === m.player1?.id) return m.player2 || null;
-        return m.player1 || null;
-    });
-    newDrops.reverse(); // Standard crossover rule
+    // 2. Advance Losers
+    // Derive drop batches directly from stageData.rounds so undoMatch() remains stateless
+    const wDropBatches = [];
+    for (let r = 0; r < stageData.rounds.length; r++) {
+        const roundW = stageData.rounds[r].filter(m => m.bracket === "winners");
+        if (roundW.length > 0) {
+            wDropBatches.push(roundW.map(m => {
+                if (m.winner?.isPhantom) return null;
+                if (m.winner?.id === m.player1?.id) return m.player2 || null;
+                return m.player1 || null;
+            }));
+        }
+    }
+
+    let minorRoundsDone = 0;
+    for (let r = 2; r < stageData.rounds.length; r++) {
+        const prevLCount = stageData.rounds[r - 1].filter(m => m.bracket === "losers").length;
+        const currLCount = stageData.rounds[r].filter(m => m.bracket === "losers").length;
+        if (currLCount > 0 && currLCount === prevLCount) {
+            minorRoundsDone++;
+        }
+    }
 
     const survivingLosers = lMatches.map(m => m.winner?.isPhantom ? null : (m.winner || null));
 
     if (wMatches.length > 0 && lMatches.length === 0) {
-        // Phase 1: First drops
-        for (let i = 0; i < newDrops.length; i += 2) {
-            newLMatches.push(createMatch(newDrops[i], newDrops[i + 1], nextRoundNum, "losers"));
+        // Phase 1: First drops (keep bracket halves aligned so Phase 2 crossover avoids rematches)
+        const firstDrops = wDropBatches[0] || [];
+        for (let i = 0; i < firstDrops.length; i += 2) {
+            newLMatches.push(createMatch(firstDrops[i], firstDrops[i + 1], nextRoundNum, "losers"));
         }
-    } else if (newDrops.length > 0) {
-        // Phase 2: Minor Round (Drops vs Survivors)
-        for (let i = 0; i < survivingLosers.length; i++) {
-            newLMatches.push(createMatch(survivingLosers[i], newDrops[i], nextRoundNum, "losers"));
-        }
-    } else if (survivingLosers.length > 1) {
-        // Phase 3: Major Round (Survivors vs Survivors)
-        for (let i = 0; i < survivingLosers.length; i += 2) {
-            newLMatches.push(createMatch(survivingLosers[i], survivingLosers[i + 1], nextRoundNum, "losers"));
+    } else {
+        const nextDropBatch = wDropBatches[1 + minorRoundsDone];
+
+        if (nextDropBatch && nextDropBatch.length === survivingLosers.length) {
+            // Phase 2: Minor Round (Drops vs Survivors) - swap adjacent pairs to cross subtrees without rematches
+            const crossedDrops = [...nextDropBatch];
+            for (let i = 0; i + 1 < crossedDrops.length; i += 2) {
+                [crossedDrops[i], crossedDrops[i + 1]] = [crossedDrops[i + 1], crossedDrops[i]];
+            }
+            for (let i = 0; i < survivingLosers.length; i++) {
+                newLMatches.push(createMatch(survivingLosers[i], crossedDrops[i], nextRoundNum, "losers"));
+            }
+        } else if (survivingLosers.length > 1) {
+            // Phase 3: Major Round (Survivors vs Survivors) whilst unmatched Winner drops wait in queue
+            for (let i = 0; i < survivingLosers.length; i += 2) {
+                newLMatches.push(createMatch(survivingLosers[i], survivingLosers[i + 1], nextRoundNum, "losers"));
+            }
         }
     }
 
-    // --- 3. GENERATE GRAND FINALS ---
+    // 3. Generate Grand Finals
     if (newWMatches.length === 0 && newLMatches.length === 0 && survivingLosers.length === 1) {
         const champMatch = stageData.rounds.flat().reverse().find(m => m.bracket === "winners");
         const wChamp = champMatch.winner?.isPhantom ? null : champMatch.winner;
